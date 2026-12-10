@@ -72,3 +72,16 @@ path = "{log_path}"
 
 # Number of days to keep log files (0-365)
 retention_days = 7
+
+# ─── Per-pattern rules ──────────────────────────────────────────────────────
+# Explicit rules are tried in order before the legacy targets above.
+# Grace is awake seconds (0-604800); grace_cwd_deleted defaults to 60 (0-3600).
+# Working-directory and stdin evidence are available on macOS only.
+#
+# [[rules]]
+# name = "mcp"
+# patterns = ["mcp-server", "playwright-mcp"]
+# grace = 60
+# evidence = ["dead_session", "live_session", "own_session"]
+# require_stdin_orphaned = true
+# kill_tree = true

@@ -6,6 +6,7 @@ use nix::sys::signal::Signal;
 use serde::Serialize;
 
 use crate::config::Config;
+use crate::policy::Verdict;
 use crate::scanner::OrphanProcess;
 
 /// Result of cleaning a single process
@@ -117,7 +118,7 @@ pub fn clean_all(
     let mut results = Vec::new();
     let mut sys = crate::util::process_snapshot();
 
-    for orphan in orphans {
+    for orphan in orphans.iter().filter(|o| o.verdict == Verdict::Kill) {
         match clean_process_with_sys(
             &mut sys,
             orphan.pid,
@@ -157,10 +158,10 @@ pub fn clean_filtered(
     }
     let mut config = Config::load()?;
     let sigterm_timeout = config.sigterm_timeout;
-    let targets_configured = !config.targets.is_empty();
     // CLI clean should execute immediately without grace period
-    config.grace_period = 0;
+    config.without_grace();
     let mut scanner = crate::scanner::Scanner::new(config)?;
+    let targets_configured = scanner.targets_configured();
     let orphans = scanner.scan()?;
 
     if let Some(p) = pattern {
@@ -183,7 +184,7 @@ pub fn clean_filtered(
                 .as_ref()
                 .map_or(true, |re| re.is_match(&o.cmdline));
             let age_ok = min_age.is_none_or(|age| o.uptime_seconds >= age);
-            pid_ok && pattern_ok && age_ok
+            o.verdict == Verdict::Kill && pid_ok && pattern_ok && age_ok
         })
         .collect();
 
@@ -258,9 +259,9 @@ pub fn clean_interactive(
     crate::scanner::container_guard()?;
     let mut config = Config::load()?;
     let sigterm_timeout = config.sigterm_timeout;
-    let targets_configured = !config.targets.is_empty();
-    config.grace_period = 0;
+    config.without_grace();
     let mut scanner = crate::scanner::Scanner::new(config)?;
+    let targets_configured = scanner.targets_configured();
     let orphans = scanner.scan()?;
 
     if let Some(p) = pattern {
@@ -283,7 +284,7 @@ pub fn clean_interactive(
                 .as_ref()
                 .map_or(true, |re| re.is_match(&o.cmdline));
             let age_ok = min_age.is_none_or(|age| o.uptime_seconds >= age);
-            pid_ok && pattern_ok && age_ok
+            o.verdict == Verdict::Kill && pid_ok && pattern_ok && age_ok
         })
         .collect();
 
@@ -291,7 +292,9 @@ pub fn clean_interactive(
     for orphan in &filtered {
         eprintln!(
             "\nPID {} - {}\n  Command: {}",
-            orphan.pid, orphan.name, orphan.cmdline
+            orphan.pid,
+            crate::util::sanitize_for_display(&orphan.name),
+            crate::util::sanitize_for_display(&orphan.cmdline)
         );
         eprint!("  Kill this process? [y/N] ");
         let mut input = String::new();
@@ -346,11 +349,15 @@ mod tests {
             pid: 99999,
             name: "test".to_string(),
             cmdline: "test cmd".to_string(),
-            first_seen: std::time::Instant::now(),
             start_time: 0,
             memory_bytes: 0,
             uptime_seconds: 0,
             evidence: crate::scanner::OrphanEvidence::DeadSession,
+            rule: "targets".to_string(),
+            verdict: Verdict::Kill,
+            cwd: crate::policy::Cwd::NotChecked,
+            stdin: crate::policy::Stdin::NotChecked,
+            newly_due: false,
         }];
         let results = clean_all(&orphans, 5, true).unwrap();
         assert_eq!(results.len(), 1);

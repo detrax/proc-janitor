@@ -22,6 +22,7 @@ categories = ["command-line-utilities", "os"]
 exclude = [".claude/", ".github/", "docs/notes/"]
 
 [dependencies]
+libc = "0.2"
 # CLI
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
@@ -70,7 +71,6 @@ clap_complete = "4"
 clap_mangen = "0.2"
 
 [dev-dependencies]
-libc = "0.2"
 tempfile = "3"
 filetime = "0.2"
 serial_test = "3"

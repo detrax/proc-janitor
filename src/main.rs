@@ -6,6 +6,8 @@ mod doctor;
 mod exec;
 mod kill;
 mod logger;
+mod policy;
+mod procinfo;
 mod scanner;
 mod session;
 mod util;
@@ -94,36 +96,50 @@ fn run() -> Result<Option<i32>> {
                     let total = format_bytes(result.total_memory_bytes);
                     if use_color() {
                         println!(
-                            "Found {} orphaned process(es) holding {}:",
+                            "Found {} orphaned process(es), {} reclaimable:",
                             result.orphan_count,
                             total.bold()
                         );
                     } else {
                         println!(
-                            "Found {} orphaned process(es) holding {total}:",
+                            "Found {} orphaned process(es), {total} reclaimable:",
                             result.orphan_count
                         );
                     }
                     for orphan in &result.orphans {
                         let mem = format_bytes(orphan.memory_bytes);
                         let uptime = format_duration(orphan.uptime_seconds);
+                        let action = match orphan.verdict {
+                            policy::Verdict::Kill => "terminate",
+                            policy::Verdict::Announce { .. } => "report only",
+                            policy::Verdict::Wait => "wait",
+                        };
                         println!(
-                            "  PID {} - {} ({}  {}  {})\n    Command: {}",
+                            "  PID {} - {} ({}  {}  {})\n    Command: {}\n    Rule: {}, cwd: {:?}, stdin: {:?}, action: {action}",
                             orphan.pid,
                             crate::util::sanitize_for_display(&orphan.name),
                             mem,
                             uptime,
                             orphan.evidence.label(),
-                            crate::util::sanitize_for_display(&orphan.cmdline)
+                            crate::util::sanitize_for_display(&orphan.cmdline),
+                            crate::util::sanitize_for_display(&orphan.rule),
+                            orphan.cwd,
+                            orphan.stdin
                         );
                     }
-                    let hint = format!(
-                        "Run 'proc-janitor clean --dry-run' to preview, then 'proc-janitor clean' to free {total}."
-                    );
-                    if use_color() {
-                        println!("\n{}", hint.yellow());
-                    } else {
-                        println!("\n{hint}");
+                    if result
+                        .orphans
+                        .iter()
+                        .any(|o| o.verdict == policy::Verdict::Kill)
+                    {
+                        let hint = format!(
+                            "Run 'proc-janitor clean --dry-run' to preview, then 'proc-janitor clean' to free {total}."
+                        );
+                        if use_color() {
+                            println!("\n{}", hint.yellow());
+                        } else {
+                            println!("\n{hint}");
+                        }
                     }
                 }
             };

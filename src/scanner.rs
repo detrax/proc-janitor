@@ -1,12 +1,14 @@
 use anyhow::Result;
 use nix::unistd::{getsid, Pid};
 use regex::Regex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 use sysinfo::System;
 
-use crate::config::Config;
+use crate::config::{Config, Rule};
+use crate::policy::{self, Cwd, Facts, Stdin, Verdict};
+use crate::procinfo::{self, CwdState};
 
 /// Detect if we're running inside a container.
 /// In containers, all processes have PPID=1 which would cause false positives.
@@ -65,7 +67,7 @@ pub fn container_guard() -> Result<()> {
 /// session, 179 are their own session leader, and only 8 have a session leader
 /// that no longer exists — which is exactly the signature of "a terminal exited
 /// and left this process behind".
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OrphanEvidence {
     /// The session leader is gone: this process was started from a session (a
@@ -139,13 +141,18 @@ pub struct OrphanProcess {
     pub pid: u32,
     pub name: String,
     pub cmdline: String,
-    #[serde(skip)]
-    pub first_seen: Instant,
     pub start_time: u64,     // Process start time for identity verification
     pub memory_bytes: u64,   // RSS memory usage in bytes
     pub uptime_seconds: u64, // How long the process has been running
     /// Why this process is considered orphaned (see [`OrphanEvidence`]).
     pub evidence: OrphanEvidence,
+    pub rule: String,
+    pub verdict: Verdict,
+    pub cwd: Cwd,
+    pub stdin: Stdin,
+    /// Whether this identity has just become due for the first time.
+    #[serde(skip)]
+    pub newly_due: bool,
 }
 
 /// Result of a scan operation (detection only, no killing)
@@ -158,11 +165,95 @@ pub struct ScanResult {
     pub targets_configured: bool,
 }
 
-/// Scanner tracks and identifies orphaned processes
+struct CompiledRule {
+    rule: Rule,
+    patterns: Vec<Regex>,
+    legacy: bool,
+}
+
+#[derive(PartialEq, Eq)]
+struct Decision {
+    rule: String,
+    evidence: OrphanEvidence,
+    cwd: Cwd,
+    stdin: Stdin,
+    verdict: Verdict,
+}
+
+impl From<&OrphanProcess> for Decision {
+    fn from(process: &OrphanProcess) -> Self {
+        // Counters alone are not new decisions and must not flood the log.
+        Self {
+            rule: process.rule.clone(),
+            evidence: process.evidence,
+            cwd: match process.cwd {
+                Cwd::Deleted { .. } => Cwd::Deleted { streak: 0, secs: 0 },
+                cwd => cwd,
+            },
+            stdin: process.stdin,
+            verdict: match process.verdict {
+                Verdict::Announce {
+                    kill_after_secs: Some(_),
+                } => Verdict::Announce {
+                    kill_after_secs: Some(0),
+                },
+                verdict => verdict,
+            },
+        }
+    }
+}
+
+struct Tracked {
+    start_time: u64,
+    first_seen: Instant,
+    last_seen: Instant,
+    deleted: Option<(Instant, u32)>,
+    announced: bool,
+    ever_due: bool,
+    last_decision: Option<Decision>,
+}
+
+impl Tracked {
+    fn new(start_time: u64, now: Instant) -> Self {
+        Self {
+            start_time,
+            first_seen: now,
+            last_seen: now,
+            deleted: None,
+            announced: false,
+            ever_due: false,
+            last_decision: None,
+        }
+    }
+
+    fn observe_cwd(&mut self, pid: u32, rule: &Rule, now: Instant) -> Cwd {
+        if !rule.kill_when_cwd_deleted && !rule.report_in_git_checkout {
+            self.deleted = None;
+            return Cwd::NotChecked;
+        }
+        let cwd = match procinfo::cwd_state(pid) {
+            CwdState::Present(path) => Cwd::Present {
+                in_git: procinfo::in_git_checkout(&path),
+            },
+            CwdState::Unknown => Cwd::Unknown,
+            CwdState::Deleted => {
+                let (since, streak) = self.deleted.get_or_insert((now, 0));
+                *streak = streak.saturating_add(1);
+                return Cwd::Deleted {
+                    streak: *streak,
+                    secs: now.duration_since(*since).as_secs(),
+                };
+            }
+        };
+        self.deleted = None;
+        cwd
+    }
+}
+
+/// Scanner tracks and identifies orphaned processes.
 pub struct Scanner {
-    config: Config,
-    tracked: HashMap<u32, OrphanProcess>,
-    target_patterns: Vec<Regex>,
+    tracked: HashMap<u32, Tracked>,
+    rules: Vec<CompiledRule>,
     whitelist_patterns: Vec<Regex>,
     /// Long-lived process table. Refreshing an existing `System` costs about
     /// half of building a fresh one each cycle (measured 2.76 ms versus 6.40 ms
@@ -179,14 +270,28 @@ pub struct Scanner {
 }
 
 impl Scanner {
-    /// Compile the target and whitelist regexes from a configuration.
-    fn compile_patterns(config: &Config) -> Result<(Vec<Regex>, Vec<Regex>)> {
-        let target_patterns = config
-            .targets
-            .iter()
-            .map(|p| compile_pattern(p))
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|e| anyhow::anyhow!("Invalid target regex pattern in configuration: {e}"))?;
+    /// Compile rule and whitelist regexes before changing any live state.
+    fn compile_patterns(config: &Config) -> Result<(Vec<CompiledRule>, Vec<Regex>)> {
+        let rules = config
+            .effective_rules()
+            .into_iter()
+            .enumerate()
+            .map(|(index, rule)| {
+                let patterns = rule
+                    .patterns
+                    .iter()
+                    .map(|p| compile_pattern(p))
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|e| {
+                        anyhow::anyhow!("Invalid target regex in rule {:?}: {e}", rule.name)
+                    })?;
+                Ok(CompiledRule {
+                    rule,
+                    patterns,
+                    legacy: index == config.rules.len(),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
 
         let whitelist_patterns = config
             .whitelist
@@ -197,19 +302,19 @@ impl Scanner {
                 anyhow::anyhow!("Invalid whitelist regex pattern in configuration: {e}")
             })?;
 
-        if target_patterns.is_empty() {
+        if rules.is_empty() {
             tracing::warn!(
                 "No target patterns configured. Scanner will not detect any orphaned processes. \
                             Run 'proc-janitor config init' to set up target patterns."
             );
         }
 
-        Ok((target_patterns, whitelist_patterns))
+        Ok((rules, whitelist_patterns))
     }
 
     /// Create a new Scanner with the given configuration
     pub fn new(config: Config) -> Result<Self> {
-        let (target_patterns, whitelist_patterns) = Self::compile_patterns(&config)?;
+        let (rules, whitelist_patterns) = Self::compile_patterns(&config)?;
 
         if detect_container_environment() {
             tracing::warn!(
@@ -219,9 +324,8 @@ impl Scanner {
         }
 
         Ok(Self {
-            config,
             tracked: HashMap::new(),
-            target_patterns,
+            rules,
             whitelist_patterns,
             // Left unrefreshed: `scan()` refreshes before every use.
             sys: System::new_with_specifics(
@@ -241,139 +345,178 @@ impl Scanner {
     /// Patterns are compiled before anything is mutated, so an invalid config
     /// leaves the scanner untouched.
     pub fn reconfigure(&mut self, config: Config) -> Result<()> {
-        let (target_patterns, whitelist_patterns) = Self::compile_patterns(&config)?;
-        self.config = config;
-        self.target_patterns = target_patterns;
+        let (rules, whitelist_patterns) = Self::compile_patterns(&config)?;
+        self.rules = rules;
         self.whitelist_patterns = whitelist_patterns;
         Ok(())
     }
 
-    /// Scan the process table and return orphaned processes that exceed grace period.
-    /// Includes orphan roots (PPID=1) and their descendant processes that match targets.
+    /// Scan once. Report new findings and return due processes in leaf-first
+    /// order so signalling a parent cannot reparent an as-yet unhandled child.
     pub fn scan(&mut self) -> Result<Vec<OrphanProcess>> {
-        let kind = crate::util::process_refresh_kind();
-        self.sys
-            .refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, kind);
-
+        self.sys.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::All,
+            crate::util::process_refresh_kind(),
+        );
         let now = Instant::now();
-
-        // Bind the pattern lists instead of calling methods on `self`: a `&self`
-        // receiver would conflict with mutating `self.tracked` further down.
-        let target_patterns = &self.target_patterns;
-        let whitelist_patterns = &self.whitelist_patterns;
-        let is_target = |cmdline: &str| matches_any(target_patterns, cmdline);
-        let is_listed = |cmdline: &str| matches_any(whitelist_patterns, cmdline);
-
-        // Phase 1: one pass over the table — children map, live PIDs, the orphan
-        // roots (PPID=1 + matches a target + not whitelisted), and the PIDs whose
-        // exit should wake the daemon early.
-        let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
-        let mut current_pids: HashSet<u32> = HashSet::new();
-        let mut orphan_roots = Vec::new();
-        let mut watch_pids: HashSet<u32> = HashSet::new();
-        for (pid, process) in self.sys.processes() {
-            let pid_u32 = pid.as_u32();
-            current_pids.insert(pid_u32);
-            let ppid = process.parent().map(|p| p.as_u32());
-            if let Some(ppid) = ppid {
-                children_map.entry(ppid).or_default().push(pid_u32);
-            }
-
-            if is_orphan(process) {
-                let cmdline = get_cmdline(process);
-                if !cmdline.is_empty() && is_target(&cmdline) && !is_listed(&cmdline) {
-                    orphan_roots.push(pid_u32);
-                    // Already an orphan: watch it so that its own exit clears the
-                    // grace-period entry without waiting for the next tick.
-                    watch_pids.insert(pid_u32);
-                }
-            } else if let Some(ppid) = ppid.filter(|p| *p > 1) {
-                // Not an orphan yet. If it would be a target once orphaned, the
-                // parent's exit is precisely the moment that happens, so watching
-                // the parent turns "notice within scan_interval" into "notice in
-                // about a millisecond".
-                let cmdline = get_cmdline(process);
-                if !cmdline.is_empty() && is_target(&cmdline) && !is_listed(&cmdline) {
-                    watch_pids.insert(ppid);
-                }
-            }
-        }
-
-        // Phase 2: expand each root to its descendants. With
-        // `require_dead_session`, a root must additionally show that the session
-        // it belonged to is gone — see [`OrphanEvidence`] for why PPID=1 alone is
-        // weak. Evidence is only computed for roots that already matched a
-        // target pattern, so this costs one `getsid()` per candidate, not per
-        // process.
-        let mut orphan_tree_pids: HashSet<u32> = HashSet::new();
-        for root in orphan_roots {
-            if self.config.require_dead_session {
-                let evidence = orphan_evidence(root, &current_pids);
-                if evidence != OrphanEvidence::DeadSession {
-                    tracing::debug!(
-                        pid = root,
-                        evidence = evidence.label(),
-                        "skipping orphan candidate: require_dead_session is set"
-                    );
-                    continue;
-                }
-            }
-            orphan_tree_pids.insert(root);
-            crate::util::collect_descendants(root, &children_map, &mut orphan_tree_pids);
-        }
-
-        // Phase 3a: snapshot the cleanable processes. The orphan tree is small,
-        // and collecting first releases the borrow on the process table so the
-        // tracking map can be updated below.
         let current_time = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let mut cleanable: Vec<OrphanProcess> = Vec::new();
+        let mut children = HashMap::<u32, Vec<u32>>::new();
+        let mut live_pids = HashSet::new();
+        let mut protected = HashSet::new();
+        let mut matched = HashMap::new();
+
         for (pid, process) in self.sys.processes() {
-            let pid_u32 = pid.as_u32();
-            if !orphan_tree_pids.contains(&pid_u32) {
-                continue;
+            let pid = pid.as_u32();
+            live_pids.insert(pid);
+            if let Some(parent) = process.parent() {
+                children.entry(parent.as_u32()).or_default().push(pid);
             }
+
             let cmdline = get_cmdline(process);
-            // Descendants must also match target patterns (don't kill unrelated children)
-            if cmdline.is_empty() || !is_target(&cmdline) || is_listed(&cmdline) {
+            if matches_any(&self.whitelist_patterns, &cmdline) {
+                protected.insert(pid);
+            } else if !cmdline.is_empty() {
+                // A rule that matches argv owns the decision. Rejected evidence
+                // must not fall through to a weaker rule or the legacy targets.
+                if let Some(index) = self
+                    .rules
+                    .iter()
+                    .position(|r| matches_any(&r.patterns, &cmdline))
+                {
+                    matched.insert(pid, (index, cmdline));
+                }
+            }
+        }
+        for pid in protected.clone() {
+            crate::util::collect_descendants(pid, &children, &mut protected);
+        }
+
+        let mut watch_pids = HashSet::new();
+        let mut roots = Vec::new();
+        for (&pid, &(index, _)) in &matched {
+            if protected.contains(&pid) {
                 continue;
             }
-            cleanable.push(OrphanProcess {
-                pid: pid_u32,
-                name: process.name().to_string_lossy().to_string(),
-                cmdline,
-                first_seen: now,
-                start_time: process.start_time(),
-                memory_bytes: process.memory(),
-                uptime_seconds: current_time.saturating_sub(process.start_time()),
-                evidence: orphan_evidence(pid_u32, &current_pids),
-            });
+            let Some(process) = self.sys.process(sysinfo::Pid::from_u32(pid)) else {
+                continue;
+            };
+            if is_orphan(process) {
+                watch_pids.insert(pid);
+                let evidence = orphan_evidence(pid, &live_pids);
+                if self.rules[index].rule.evidence.contains(&evidence) {
+                    roots.push((pid, None, Some(evidence)));
+                }
+            } else if let Some(parent) = process.parent().map(|p| p.as_u32()).filter(|p| *p > 1) {
+                watch_pids.insert(parent);
+            }
         }
 
-        // Phase 3b: apply the grace period. Only `first_seen` is history — it is
-        // the anchor the grace period is measured from, so it must survive. Every
-        // other field is carried over from the fresh snapshot, otherwise a
-        // long-lived orphan keeps reporting the memory, uptime and command line
-        // it had when the daemon first noticed it, which can be hours stale.
+        let mut visited = HashSet::new();
         let mut due = Vec::new();
-        for mut candidate in cleanable {
-            if let Some(existing) = self.tracked.get(&candidate.pid) {
-                candidate.first_seen = existing.first_seen;
+        while let Some((pid, inherited, root_evidence)) = roots.pop() {
+            if protected.contains(&pid) || !visited.insert(pid) {
+                continue;
             }
-            if now.duration_since(candidate.first_seen).as_secs() >= self.config.grace_period {
-                due.push(candidate.clone());
+            let Some(process) = self.sys.process(sysinfo::Pid::from_u32(pid)) else {
+                continue;
+            };
+            let mut forced_rule = inherited;
+            let own = matched.remove(&pid);
+            if let Some(index) = inherited.or_else(|| own.as_ref().map(|&(index, _)| index)) {
+                let compiled = &self.rules[index];
+                let rule = &compiled.rule;
+                let evidence = root_evidence.unwrap_or_else(|| orphan_evidence(pid, &live_pids));
+                // Legacy required a dead session on the root only. Preserve
+                // that behaviour for legacy matching descendants.
+                if inherited.is_some() || compiled.legacy || rule.evidence.contains(&evidence) {
+                    let start_time = process.start_time();
+                    let tracked = self
+                        .tracked
+                        .entry(pid)
+                        .or_insert_with(|| Tracked::new(start_time, now));
+                    if tracked.start_time != start_time {
+                        *tracked = Tracked::new(start_time, now);
+                    }
+                    tracked.last_seen = now;
+                    let (cwd, stdin, verdict) = if inherited.is_some() {
+                        tracked.deleted = None;
+                        (Cwd::NotChecked, Stdin::NotChecked, Verdict::Kill)
+                    } else {
+                        let cwd = tracked.observe_cwd(pid, rule, now);
+                        let stdin = if rule.require_stdin_orphaned {
+                            procinfo::stdin_state(pid)
+                        } else {
+                            Stdin::NotChecked
+                        };
+                        let verdict = policy::decide(
+                            rule,
+                            &Facts {
+                                awake_secs: now.duration_since(tracked.first_seen).as_secs(),
+                                cwd,
+                                stdin,
+                            },
+                        );
+                        (cwd, stdin, verdict)
+                    };
+                    if verdict == Verdict::Kill && rule.kill_tree {
+                        forced_rule = Some(index);
+                    }
+                    let candidate = OrphanProcess {
+                        pid,
+                        name: process.name().to_string_lossy().to_string(),
+                        cmdline: own.map_or_else(|| get_cmdline(process), |(_, cmdline)| cmdline),
+                        start_time,
+                        memory_bytes: process.memory(),
+                        uptime_seconds: current_time.saturating_sub(start_time),
+                        evidence,
+                        rule: rule.name.clone(),
+                        verdict,
+                        cwd,
+                        stdin,
+                        newly_due: verdict == Verdict::Kill && !tracked.ever_due,
+                    };
+
+                    let decision = Decision::from(&candidate);
+                    if tracked.last_decision.as_ref() != Some(&decision) {
+                        tracing::info!(pid, rule = %rule.name, evidence = ?evidence, ?cwd, ?stdin, ?verdict, "orphan decision");
+                        tracked.last_decision = Some(decision);
+                    }
+                    match verdict {
+                        Verdict::Kill => {
+                            tracked.ever_due = true;
+                            due.push(candidate);
+                        }
+                        Verdict::Announce { .. } if !tracked.announced => {
+                            tracked.announced = true;
+                            due.push(candidate);
+                        }
+                        _ => {}
+                    }
+                }
             }
-            self.tracked.insert(candidate.pid, candidate);
+            if let Some(children) = children.get(&pid) {
+                roots.extend(children.iter().map(|&child| (child, forced_rule, None)));
+            }
         }
+        due.reverse();
 
-        // Remove processes that are no longer running
-        self.tracked.retain(|pid, _| current_pids.contains(pid));
-
+        self.tracked.retain(|pid, tracked| {
+            if tracked.last_seen != now {
+                tracked.deleted = None;
+            }
+            self.sys
+                .process(sysinfo::Pid::from_u32(*pid))
+                .is_some_and(|p| p.start_time() == tracked.start_time)
+        });
         self.watch_pids = watch_pids.into_iter().collect();
-
         Ok(due)
+    }
+
+    pub fn targets_configured(&self) -> bool {
+        !self.rules.is_empty()
     }
 
     /// PIDs whose exit should end the daemon's sleep early, as of the last
@@ -452,7 +595,7 @@ pub fn scan() -> Result<ScanResult> {
     let mut config = Config::load()?;
     // CLI scan should show results immediately without grace period.
     // Grace period is only meaningful for the daemon which persists Scanner state.
-    config.grace_period = 0;
+    config.without_grace();
     let mut scanner = Scanner::new(config)?;
     scan_with_scanner(&mut scanner)
 }
@@ -461,10 +604,14 @@ pub fn scan() -> Result<ScanResult> {
 /// This is used by the daemon to maintain grace_period tracking between scan cycles.
 /// Detection only — does not kill any processes.
 pub fn scan_with_scanner(scanner: &mut Scanner) -> Result<ScanResult> {
-    let targets_configured = !scanner.target_patterns.is_empty();
+    let targets_configured = scanner.targets_configured();
     let orphans = scanner.scan()?;
     let orphan_count = orphans.len();
-    let total_memory_bytes = orphans.iter().map(|o| o.memory_bytes).sum();
+    let total_memory_bytes = orphans
+        .iter()
+        .filter(|o| o.verdict == Verdict::Kill)
+        .map(|o| o.memory_bytes)
+        .sum();
 
     Ok(ScanResult {
         orphans,
@@ -506,6 +653,7 @@ mod tests {
             grace_period: 30,
             sigterm_timeout: 5,
             targets: vec![],
+            rules: vec![],
             whitelist: vec![],
             require_dead_session: false,
             logging: crate::config::LoggingConfig {
@@ -525,6 +673,7 @@ mod tests {
             grace_period: 30,
             sigterm_timeout: 5,
             targets: vec!["[invalid".to_string()],
+            rules: vec![],
             whitelist: vec![],
             require_dead_session: false,
             logging: crate::config::LoggingConfig {

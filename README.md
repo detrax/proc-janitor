@@ -170,6 +170,32 @@ Once the daemon has seen a target process, it notices within about 30 ms when th
 process's terminal dies. It then waits a grace period (default 30 s) so the process
 can exit on its own, and logs every kill.
 
+### Rules
+
+Use `[[rules]]` in the TOML config to give different orphan targets their own
+grace periods and accepted session evidence. Explicit rules are tried in file
+order. The first matching pattern selects the rule even if its evidence
+rejects the process. Existing `targets` are a final fallback for command lines
+that match no explicit rule, using `grace_period` and `require_dead_session`.
+
+```toml
+[[rules]]
+name = "mcp"
+patterns = ["mcp-server", "playwright-mcp"]
+grace = 60
+evidence = ["dead_session", "live_session", "own_session"]
+require_stdin_orphaned = true
+kill_tree = true
+```
+
+Grace is measured in awake seconds. With `require_stdin_orphaned`, a match is
+only terminated if stdin has no peer. A rule can also report Git checkouts
+without terminating them (`report_in_git_checkout`) and use a separate grace
+period for a deleted working directory (`kill_when_cwd_deleted` and
+`grace_cwd_deleted`). Working-directory and stdin evidence are macOS-only.
+With `kill_tree`, unmatched descendants can be terminated too. Whitelisted
+processes and their descendants are always kept.
+
 ## Safe by default
 
 proc-janitor kills processes, so it is built to refuse when unsure:

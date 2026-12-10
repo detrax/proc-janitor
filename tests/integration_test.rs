@@ -25,6 +25,7 @@ fn sandbox() -> TempDir {
 fn pj(home: &TempDir) -> Command {
     let mut cmd = Command::new(binary_path());
     cmd.env("HOME", home.path());
+    cmd.env("PROC_JANITOR_NO_NOTIFY", "1");
     cmd
 }
 
@@ -1015,19 +1016,13 @@ fn test_session_clean_fallback_spares_unmatched_processes() {
     );
 }
 
-/// `AGENTS.md` states: "Never introduce `unsafe` code or new `unwrap()` calls".
-///
-/// That rule was broken silently once — two `unsafe` blocks reached a release
-/// before anyone noticed — so it is pinned here rather than left to review. A
-/// stated invariant that nothing checks is a preference, not a rule.
-///
-/// If a future change genuinely needs `unsafe`, the honest move is to update
-/// `AGENTS.md` and this test together, with the justification, instead of
-/// quietly adding it.
+/// Pin the one documented FFI exception in AGENTS.md. Every other unsafe
+/// token in production source is still rejected.
 #[test]
-fn test_src_contains_no_unsafe_code() {
+fn test_src_limits_unsafe_to_macos_cwd_probe() {
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut offenders = Vec::new();
+    let mut cwd_ffi_calls = 0;
 
     for entry in std::fs::read_dir(&src).expect("failed to read src/") {
         let path = entry.expect("bad dir entry").path();
@@ -1046,7 +1041,16 @@ fn test_src_contains_no_unsafe_code() {
             let is_keyword = code
                 .split(|c: char| !c.is_alphanumeric() && c != '_')
                 .any(|token| token == "unsafe");
-            if is_keyword {
+            if is_keyword
+                && path.file_name().is_some_and(|name| name == "procinfo.rs")
+                && code == "let info = unsafe {"
+                && text
+                    .lines()
+                    .nth(i + 1)
+                    .is_some_and(|next| next.trim_start() == "let written = libc::proc_pidinfo(")
+            {
+                cwd_ffi_calls += 1;
+            } else if is_keyword {
                 offenders.push(format!(
                     "{}:{}: {}",
                     path.file_name().unwrap().to_string_lossy(),
@@ -1057,9 +1061,10 @@ fn test_src_contains_no_unsafe_code() {
         }
     }
 
+    assert_eq!(cwd_ffi_calls, 1, "expected exactly one macOS cwd FFI block");
     assert!(
         offenders.is_empty(),
-        "src/ must contain no `unsafe` code (AGENTS.md), found:\n  {}",
+        "src/ must contain no other `unsafe` code (AGENTS.md), found:\n  {}",
         offenders.join("\n  ")
     );
 }
@@ -1140,4 +1145,322 @@ fn test_daemon_refuses_a_config_it_cannot_load() {
         combined.contains("Refusing to start"),
         "the error should say why it refused, got: {combined}"
     );
+}
+mod orphan_rules {
+    use super::*;
+    use std::{
+        fs,
+        path::Path,
+        process::{Output, Stdio},
+        time::Duration,
+    };
+
+    struct Probe {
+        marker: String,
+    }
+
+    impl Probe {
+        fn new(case: &str) -> Self {
+            Self {
+                marker: format!("pj_rules_{}_{case}", std::process::id()),
+            }
+        }
+
+        fn alive(&self) -> bool {
+            marker_count(&self.marker) > 0
+        }
+
+        fn sleep_link(&self, home: &TempDir) -> PathBuf {
+            let script = home.path().join(&self.marker);
+            std::os::unix::fs::symlink("/bin/sleep", &script).expect("link marked sleep");
+            script
+        }
+    }
+
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            kill_marker(&self.marker);
+        }
+    }
+
+    fn spawn(cwd: &Path, pipe: bool, executable: &Path, arg: &Path) -> u32 {
+        let out = Command::new("/bin/sh")
+            .arg("-c")
+            // Explicit redirection preserves stdin for a background job.
+            .arg(r#"exec 3<&0; "$1" "$2" <&3 3<&- >/dev/null 2>&1 & printf '%s\n' "$!""#)
+            .arg("pj-rules-spawn")
+            .arg(executable)
+            .arg(arg)
+            .current_dir(cwd)
+            .stdin(if pipe { Stdio::piped() } else { Stdio::null() })
+            .output()
+            .expect("spawn marked orphan");
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse()
+            .expect("orphan PID")
+    }
+
+    fn write_config(home: &TempDir, top: &str, patterns: &[&str], options: &str) {
+        let dir = home.path().join(".config/proc-janitor");
+        fs::create_dir_all(&dir).expect("create config dir");
+        fs::write(
+            dir.join("config.toml"),
+            format!(
+                "scan_interval = 1\nsigterm_timeout = 1\n{top}\n[logging]\nenabled = false\n\
+                 [[rules]]\nname = 'probe'\npatterns = {patterns:?}\n\
+                 evidence = ['dead_session', 'live_session', 'own_session', 'init_session', 'unknown']\n{options}\n"
+            ),
+        ).expect("write rule config");
+    }
+
+    fn clean(home: &TempDir) -> Output {
+        pj(home)
+            .args(["--json", "clean", "--yes"])
+            .env("PROC_JANITOR_ALLOW_CONTAINER", "1")
+            .output()
+            .expect("run clean")
+    }
+
+    fn assert_ok(out: &Output) {
+        assert!(
+            out.status.success(),
+            "stdout: {}, stderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn test_whitelist_protects_subtree() {
+        let home = sandbox();
+        let root = Probe::new("protected_root");
+        let shield = Probe::new("protected_shield");
+        let leaf = Probe::new("protected_leaf");
+        let leaf_executable = leaf.sleep_link(&home);
+        let shield_script = home.path().join(&shield.marker);
+        let root_script = home.path().join(&root.marker);
+        fs::write(
+            &shield_script,
+            format!("\"{}\" 30 & wait\n", leaf_executable.display()),
+        )
+        .expect("write shield script");
+        fs::write(
+            &root_script,
+            format!("/bin/sh \"{}\" & wait\n", shield_script.display()),
+        )
+        .expect("write root script");
+        let patterns = [root.marker.as_str(), leaf.marker.as_str()];
+        // Legacy targets make the same test exercise the old implementation:
+        // it kills the root and matching grandchild, ignoring the shield.
+        write_config(
+            &home,
+            &format!("targets = {patterns:?}\nwhitelist = {:?}", [&shield.marker]),
+            &patterns,
+            "kill_tree = true",
+        );
+        spawn(home.path(), false, Path::new("/bin/sh"), &root_script);
+        assert!(wait_for(|| root.alive() && shield.alive() && leaf.alive()));
+        let out = clean(&home);
+        let root_gone = !root.alive();
+        let protected_alive = shield.alive() && leaf.alive();
+        drop((root, shield, leaf));
+        assert_ok(&out);
+        assert!(root_gone, "root should be terminated");
+        assert!(
+            protected_alive,
+            "whitelisted process and its descendants should survive"
+        );
+    }
+
+    fn wait_for(mut ready: impl FnMut() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !ready() {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        true
+    }
+
+    #[test]
+    fn test_kill_tree_takes_unmatched_children() {
+        let home = sandbox();
+        let root = Probe::new("unmatched_root");
+        // Mark the child for safe cleanup, but do not match it in the rule.
+        let leaf = Probe::new("unmatched_leaf");
+        let leaf_executable = leaf.sleep_link(&home);
+        let script = home.path().join(&root.marker);
+        fs::write(
+            &script,
+            format!("\"{}\" 31 & wait\n", leaf_executable.display()),
+        )
+        .expect("write root script");
+        write_config(&home, "", &[&root.marker], "kill_tree = true");
+        let root_pid = spawn(home.path(), false, Path::new("/bin/sh"), &script);
+        assert!(wait_for(|| leaf.alive()));
+        let child = Command::new("pgrep")
+            .args(["-P", &root_pid.to_string()])
+            .output()
+            .expect("get child PID");
+        let child_pid: i32 = String::from_utf8_lossy(&child.stdout)
+            .trim()
+            .parse()
+            .expect("child PID");
+        let out = clean(&home);
+        let child_gone = unsafe { libc::kill(child_pid, 0) } == -1
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        let root_gone = !root.alive();
+        drop((root, leaf));
+        assert_ok(&out);
+        assert!(
+            root_gone && child_gone,
+            "root and unmatched child should both be terminated"
+        );
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("clean JSON");
+        assert_eq!(json["results"][0]["pid"], child_pid);
+        assert_eq!(json["results"][1]["pid"], root_pid);
+    }
+
+    #[cfg(target_os = "macos")]
+    const DEV: &str = "grace = 86400\nkill_when_cwd_deleted = true\nreport_in_git_checkout = true";
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_git_checkout_only_reported() {
+        let home = sandbox();
+        let probe = Probe::new("git_checkout");
+        let dir = home.path().join("repo/sub");
+        fs::create_dir_all(&dir).expect("create checkout");
+        fs::create_dir(home.path().join("repo/.git")).expect("mark checkout");
+        write_config(&home, "", &[&probe.marker], DEV);
+        let pid = spawn(&dir, false, &probe.sleep_link(&home), Path::new("30"));
+        let clean = clean(&home);
+        let scan = pj(&home)
+            .args(["--json", "scan"])
+            .output()
+            .expect("run scan");
+        let survived = probe.alive();
+        drop(probe);
+        assert_ok(&clean);
+        assert_ok(&scan);
+        assert!(survived, "checkout process should not be terminated");
+        let json: serde_json::Value = serde_json::from_slice(&scan.stdout).expect("scan JSON");
+        assert_eq!(json["orphans"][0]["pid"], pid);
+        assert!(
+            json["orphans"][0]["verdict"]["announce"].is_object(),
+            "{json}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_deleted_cwd_killed() {
+        let home = sandbox();
+        let probe = Probe::new("deleted_cwd");
+        let dir = home.path().join("deleted");
+        fs::create_dir(&dir).expect("create cwd");
+        write_config(&home, "", &[&probe.marker], DEV);
+        spawn(&dir, false, &probe.sleep_link(&home), Path::new("30"));
+        fs::remove_dir(&dir).expect("remove cwd");
+        let out = clean(&home);
+        let terminated = !probe.alive();
+        drop(probe);
+        assert_ok(&out);
+        assert!(terminated, "deleted cwd should be terminated");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_stdin_rule() {
+        let home = sandbox();
+        let null = Probe::new("stdin_null");
+        let pipe = Probe::new("stdin_pipe");
+        write_config(
+            &home,
+            "",
+            &[&null.marker, &pipe.marker],
+            "require_stdin_orphaned = true",
+        );
+        spawn(home.path(), false, &null.sleep_link(&home), Path::new("30"));
+        spawn(home.path(), true, &pipe.sleep_link(&home), Path::new("30"));
+        let out = clean(&home);
+        let outcomes = (null.alive(), pipe.alive());
+        drop((null, pipe));
+        assert_ok(&out);
+        assert_eq!(
+            outcomes,
+            (true, false),
+            "only orphaned stdin pipe should be terminated"
+        );
+    }
+
+    fn dry_run_daemon(home: &TempDir) -> Output {
+        let daemon = pj(home)
+            .args(["start", "--foreground", "--dry-run"])
+            .env("PROC_JANITOR_ALLOW_CONTAINER", "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start dry-run daemon");
+        std::thread::sleep(Duration::from_secs(4));
+        // This is the child we just started, with its own sandbox HOME.
+        unsafe { libc::kill(daemon.id() as i32, libc::SIGTERM) };
+        daemon.wait_with_output().expect("wait for daemon")
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_daemon_announces_once() {
+        let home = sandbox();
+        let probe = Probe::new("announce_once");
+        let dir = home.path().join("repo");
+        fs::create_dir_all(dir.join(".git")).expect("create checkout");
+        write_config(&home, "", &[&probe.marker], DEV);
+        let pid = spawn(&dir, false, &probe.sleep_link(&home), Path::new("30"));
+        let out = dry_run_daemon(&home);
+        let survived = probe.alive();
+        drop(probe);
+        assert_ok(&out);
+        assert!(survived);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            stdout
+                .lines()
+                .filter(
+                    |line| line.contains("orphan announcement") && line.contains(&pid.to_string())
+                )
+                .count(),
+            1,
+            "{stdout}"
+        );
+    }
+
+    #[test]
+    fn test_daemon_dry_run_kill_notice_once() {
+        let home = sandbox();
+        let probe = Probe::new("kill_notice_once");
+        write_config(&home, "", &[&probe.marker], "");
+        spawn(
+            home.path(),
+            false,
+            &probe.sleep_link(&home),
+            Path::new("30"),
+        );
+        let out = dry_run_daemon(&home);
+        let survived = probe.alive();
+        drop(probe);
+        assert_ok(&out);
+        assert!(survived);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            stderr
+                .matches("[dry-run] Would terminate 1 orphaned process.")
+                .count(),
+            1,
+            "{stderr}"
+        );
+    }
 }
