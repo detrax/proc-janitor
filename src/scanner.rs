@@ -150,6 +150,9 @@ pub struct OrphanProcess {
     pub verdict: Verdict,
     pub cwd: Cwd,
     pub stdin: Stdin,
+    /// Whether this identity has just become due for the first time.
+    #[serde(skip)]
+    pub newly_due: bool,
 }
 
 /// Result of a scan operation (detection only, no killing)
@@ -206,6 +209,7 @@ struct Tracked {
     last_seen: Instant,
     deleted: Option<(Instant, u32)>,
     announced: bool,
+    ever_due: bool,
     last_decision: Option<Decision>,
 }
 
@@ -217,6 +221,7 @@ impl Tracked {
             last_seen: now,
             deleted: None,
             announced: false,
+            ever_due: false,
             last_decision: None,
         }
     }
@@ -471,6 +476,7 @@ impl Scanner {
                         verdict,
                         cwd,
                         stdin,
+                        newly_due: verdict == Verdict::Kill && !tracked.ever_due,
                     };
 
                     let decision = Decision::from(&candidate);
@@ -479,7 +485,10 @@ impl Scanner {
                         tracked.last_decision = Some(decision);
                     }
                     match verdict {
-                        Verdict::Kill => due.push(candidate),
+                        Verdict::Kill => {
+                            tracked.ever_due = true;
+                            due.push(candidate);
+                        }
                         Verdict::Announce { .. } if !tracked.announced => {
                             tracked.announced = true;
                             due.push(candidate);

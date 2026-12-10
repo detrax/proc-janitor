@@ -25,6 +25,7 @@ fn sandbox() -> TempDir {
 fn pj(home: &TempDir) -> Command {
     let mut cmd = Command::new(binary_path());
     cmd.env("HOME", home.path());
+    cmd.env("PROC_JANITOR_NO_NOTIFY", "1");
     cmd
 }
 
@@ -1393,6 +1394,73 @@ mod orphan_rules {
             outcomes,
             (true, false),
             "only orphaned stdin pipe should be terminated"
+        );
+    }
+
+    fn dry_run_daemon(home: &TempDir) -> Output {
+        let daemon = pj(home)
+            .args(["start", "--foreground", "--dry-run"])
+            .env("PROC_JANITOR_ALLOW_CONTAINER", "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start dry-run daemon");
+        std::thread::sleep(Duration::from_secs(4));
+        // This is the child we just started, with its own sandbox HOME.
+        unsafe { libc::kill(daemon.id() as i32, libc::SIGTERM) };
+        daemon.wait_with_output().expect("wait for daemon")
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_daemon_announces_once() {
+        let home = sandbox();
+        let probe = Probe::new("announce_once");
+        let dir = home.path().join("repo");
+        fs::create_dir_all(dir.join(".git")).expect("create checkout");
+        write_config(&home, "", &[&probe.marker], DEV);
+        let pid = spawn(&dir, false, &probe.sleep_link(&home), Path::new("30"));
+        let out = dry_run_daemon(&home);
+        let survived = probe.alive();
+        drop(probe);
+        assert_ok(&out);
+        assert!(survived);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            stdout
+                .lines()
+                .filter(
+                    |line| line.contains("orphan announcement") && line.contains(&pid.to_string())
+                )
+                .count(),
+            1,
+            "{stdout}"
+        );
+    }
+
+    #[test]
+    fn test_daemon_dry_run_kill_notice_once() {
+        let home = sandbox();
+        let probe = Probe::new("kill_notice_once");
+        write_config(&home, "", &[&probe.marker], "");
+        spawn(
+            home.path(),
+            false,
+            &probe.sleep_link(&home),
+            Path::new("30"),
+        );
+        let out = dry_run_daemon(&home);
+        let survived = probe.alive();
+        drop(probe);
+        assert_ok(&out);
+        assert!(survived);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            stderr
+                .matches("[dry-run] Would terminate 1 orphaned process.")
+                .count(),
+            1,
+            "{stderr}"
         );
     }
 }

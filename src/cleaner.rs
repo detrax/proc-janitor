@@ -357,6 +357,7 @@ mod tests {
             verdict: Verdict::Kill,
             cwd: crate::policy::Cwd::NotChecked,
             stdin: crate::policy::Stdin::NotChecked,
+            newly_due: false,
         }];
         let results = clean_all(&orphans, 5, true).unwrap();
         assert_eq!(results.len(), 1);

@@ -1,6 +1,7 @@
 use crate::config::Config;
 use crate::logger;
-use crate::scanner::{self, Scanner};
+use crate::policy::{Cwd, Stdin, Verdict};
+use crate::scanner::{self, OrphanProcess, Scanner};
 use anyhow::{bail, Context, Result};
 use daemonize::Daemonize;
 use owo_colors::OwoColorize;
@@ -191,33 +192,47 @@ impl Daemon {
             self.check_config_reload();
             match scanner::scan_with_scanner(&mut self.scanner) {
                 Ok(result) if !result.orphans.is_empty() => {
-                    let count = result.orphans.len();
+                    let found: Vec<_> = result
+                        .orphans
+                        .iter()
+                        .filter(|o| matches!(o.verdict, Verdict::Announce { .. }))
+                        .collect();
+                    if !found.is_empty() {
+                        let text = announcement_text(&found, self.dry_run);
+                        let pids: Vec<_> = found.iter().map(|o| o.pid).collect();
+                        tracing::info!(?pids, %text, "orphan announcement");
+                        notify(&text);
+                    }
+
+                    let mut due = result.orphans;
+                    due.retain(|o| o.verdict == Verdict::Kill);
                     if self.dry_run {
-                        eprintln!("[DRY-RUN] Would clean {count} orphaned process(es):");
-                        for orphan in &result.orphans {
-                            eprintln!(
-                                "[DRY-RUN]   PID {} - {} ({})",
-                                orphan.pid,
-                                crate::util::sanitize_for_display(&orphan.name),
-                                crate::util::sanitize_for_display(&orphan.cmdline)
-                            );
+                        // Only the first due scan for an identity needs a
+                        // notice. A dry-run process may survive indefinitely.
+                        due.retain(|o| o.newly_due);
+                        if !due.is_empty() {
+                            let text = kill_text(due.len(), true);
+                            eprintln!("{text}");
+                            for orphan in due {
+                                eprintln!(
+                                    "[dry-run]   PID {} - {} ({})",
+                                    orphan.pid,
+                                    crate::util::sanitize_for_display(&orphan.name),
+                                    crate::util::sanitize_for_display(&orphan.cmdline)
+                                );
+                            }
+                            notify(&text);
                         }
-                    } else {
-                        match crate::cleaner::clean_all(
-                            &result.orphans,
-                            self.config.sigterm_timeout,
-                            false,
-                        ) {
+                    } else if !due.is_empty() {
+                        match crate::cleaner::clean_all(&due, self.config.sigterm_timeout, false) {
                             Ok(results) => {
                                 let cleaned = results.iter().filter(|r| r.success).count();
                                 if cleaned > 0 {
-                                    send_notification(cleaned);
+                                    notify(&kill_text(cleaned, false));
                                 }
                                 record_cleanup_stats(&results);
                             }
-                            Err(e) => {
-                                eprintln!("Error cleaning {count} processes: {e}");
-                            }
+                            Err(e) => eprintln!("Error cleaning {} processes: {e}", due.len()),
                         }
                     }
                 }
@@ -245,29 +260,65 @@ impl Daemon {
     }
 }
 
-/// Send a macOS notification when processes are cleaned
-#[cfg(target_os = "macos")]
-fn send_notification(count: usize) {
-    let msg = if count == 1 {
-        "Cleaned 1 orphaned process.".to_string()
-    } else {
-        format!("Cleaned {count} orphaned processes.")
+fn announcement_text(found: &[&OrphanProcess], dry_run: bool) -> String {
+    let prefix = if dry_run { "[dry-run] " } else { "" };
+    let [one] = found else {
+        return format!(
+            "{prefix}{} new findings, details: proc-janitor scan",
+            found.len()
+        );
     };
-    // Fire and forget — don't block the daemon loop
-    let _ = std::process::Command::new("osascript")
-        .args([
-            "-e",
-            &format!("display notification \"{msg}\" with title \"proc-janitor\""),
-        ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+    let name = crate::util::sanitize_for_display(&one.name);
+    if let Verdict::Announce {
+        kill_after_secs: Some(secs),
+    } = one.verdict
+    {
+        return format!(
+            "{prefix}{name}: will be terminated in {}h",
+            secs.div_ceil(3600)
+        );
+    }
+    let reason = match (one.stdin, one.cwd) {
+        (Stdin::Connected, _) => "stdin connected",
+        (Stdin::Unknown, _) => "stdin unknown",
+        (Stdin::Other, _) => "stdin is not a pipe or socket",
+        (_, Cwd::Present { in_git: true }) => "git checkout",
+        (_, Cwd::Unknown) => "cwd unknown",
+        _ => "no reason to terminate",
+    };
+    format!("{prefix}{name}: report only ({reason})")
+}
+
+fn kill_text(count: usize, dry_run: bool) -> String {
+    let plural = if count == 1 { "" } else { "es" };
+    if dry_run {
+        format!("[dry-run] Would terminate {count} orphaned process{plural}.")
+    } else {
+        format!("Cleaned {count} orphaned process{plural}.")
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn notify(text: &str) {
+    if matches!(std::env::var("PROC_JANITOR_NO_NOTIFY").as_deref(), Ok("1")) {
+        return;
+    }
+    const SCRIPT: &str = r#"on run argv
+        display notification (item 1 of argv) with title "proc-janitor"
+    end run"#;
+    let text = text.to_owned();
+    // Pass process-derived text as data, and reap osascript off the scan loop.
+    std::thread::spawn(move || {
+        let _ = std::process::Command::new("/usr/bin/osascript")
+            .args(["-e", SCRIPT, "--", &text])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    });
 }
 
 #[cfg(not(target_os = "macos"))]
-fn send_notification(_count: usize) {
-    // Notifications not supported on this platform
-}
+fn notify(_text: &str) {}
 
 /// A single cleanup event record
 #[derive(Serialize, Deserialize)]
@@ -965,6 +1016,43 @@ pub fn status(json: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_announcement_text() {
+        let mut found = scanner::OrphanProcess {
+            pid: 42,
+            name: "dev".to_string(),
+            cmdline: "dev".to_string(),
+            start_time: 0,
+            memory_bytes: 0,
+            uptime_seconds: 0,
+            evidence: scanner::OrphanEvidence::LiveSession,
+            rule: "dev".to_string(),
+            verdict: Verdict::Announce {
+                kill_after_secs: None,
+            },
+            cwd: Cwd::Present { in_git: true },
+            stdin: Stdin::NotChecked,
+            newly_due: false,
+        };
+        assert!(announcement_text(&[&found], false).contains("report only (git checkout)"));
+        assert_eq!(
+            announcement_text(&[&found, &found, &found], false),
+            "3 new findings, details: proc-janitor scan"
+        );
+        assert!(announcement_text(&[&found], true).starts_with("[dry-run] "));
+        found.verdict = Verdict::Announce {
+            kill_after_secs: Some(86300),
+        };
+        assert_eq!(
+            announcement_text(&[&found], false),
+            "dev: will be terminated in 24h"
+        );
+        assert_eq!(
+            kill_text(1, true),
+            "[dry-run] Would terminate 1 orphaned process."
+        );
+    }
 
     #[test]
     fn test_daemon_status_serialization() {
