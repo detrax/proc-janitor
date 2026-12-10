@@ -94,7 +94,9 @@ pub enum Cwd {
 pub enum Stdin {
     NotChecked,
     Orphaned,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Connected,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Other,
     Unknown,
 }
