@@ -6,6 +6,8 @@ mod doctor;
 mod exec;
 mod kill;
 mod logger;
+#[allow(dead_code)] // Used by the rule-aware scanner.
+mod policy;
 mod scanner;
 mod session;
 mod util;
