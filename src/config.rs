@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
-use crate::util::use_color;
+use crate::{scanner::OrphanEvidence, util::use_color};
 
 // Field defaults so that a config file missing keys (e.g. written by an older
 // version, or hand-edited) still loads instead of failing to parse. Without
@@ -14,6 +14,9 @@ fn default_scan_interval() -> u64 {
 }
 fn default_grace_period() -> u64 {
     30
+}
+fn default_grace_cwd_deleted() -> u64 {
+    60
 }
 fn default_sigterm_timeout() -> u64 {
     5
@@ -33,6 +36,26 @@ fn default_log_path() -> String {
         .to_string()
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Rule {
+    pub name: String,
+    pub patterns: Vec<String>,
+    #[serde(default)]
+    pub grace: u64,
+    pub evidence: Vec<OrphanEvidence>,
+    #[serde(default)]
+    pub require_stdin_orphaned: bool,
+    #[serde(default)]
+    pub kill_when_cwd_deleted: bool,
+    #[serde(default = "default_grace_cwd_deleted")]
+    pub grace_cwd_deleted: u64,
+    #[serde(default)]
+    pub report_in_git_checkout: bool,
+    #[serde(default)]
+    pub kill_tree: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default = "default_scan_interval")]
@@ -44,6 +67,8 @@ pub struct Config {
     // Missing targets => empty => safe no-op (see Config::load).
     #[serde(default)]
     pub targets: Vec<String>,
+    #[serde(default)]
+    pub rules: Vec<Rule>,
     #[serde(default)]
     pub whitelist: Vec<String>,
     /// Require positive evidence that the process's session is gone before
@@ -97,6 +122,7 @@ impl Default for Config {
                     "claude".to_string(),
                     "node.*mcp".to_string(),
                 ],
+                rules: Vec::new(),
                 whitelist: vec!["node.*server".to_string(), "pm2".to_string()],
                 require_dead_session: false,
                 logging: LoggingConfig {
@@ -128,6 +154,7 @@ impl Config {
                 "claude".to_string(),
                 "node.*mcp".to_string(),
             ],
+            rules: Vec::new(),
             whitelist: vec!["node.*server".to_string(), "pm2".to_string()],
             require_dead_session: false,
             logging: LoggingConfig {
@@ -138,7 +165,42 @@ impl Config {
         })
     }
 
-    /// Validate all regex patterns in the configuration
+    /// Explicit rules in file order, then legacy targets as one fallback rule.
+    #[allow(dead_code)] // Used by the rule-aware scanner.
+    pub fn effective_rules(&self) -> Vec<Rule> {
+        let mut rules = self.rules.clone();
+        if !self.targets.is_empty() {
+            use OrphanEvidence::*;
+            rules.push(Rule {
+                name: "targets".to_string(),
+                patterns: self.targets.clone(),
+                grace: self.grace_period,
+                evidence: if self.require_dead_session {
+                    vec![DeadSession]
+                } else {
+                    vec![DeadSession, OwnSession, InitSession, LiveSession, Unknown]
+                },
+                require_stdin_orphaned: false,
+                kill_when_cwd_deleted: false,
+                grace_cwd_deleted: default_grace_cwd_deleted(),
+                report_in_git_checkout: false,
+                kill_tree: false,
+            });
+        }
+        rules
+    }
+
+    /// One-shot CLI commands evaluate without waiting.
+    #[allow(dead_code)] // Used by the rule-aware CLI.
+    pub fn without_grace(&mut self) {
+        self.grace_period = 0;
+        for rule in &mut self.rules {
+            rule.grace = 0;
+            rule.grace_cwd_deleted = 0;
+        }
+    }
+
+    /// Validate rules, numeric settings and regex patterns.
     pub fn validate(&self) -> Result<()> {
         // Validate scan_interval range
         if self.scan_interval == 0 || self.scan_interval > 3600 {
@@ -164,12 +226,32 @@ impl Config {
             );
         }
 
-        // Validate pattern counts
-        if self.targets.len() > 100 {
-            anyhow::bail!(
-                "Too many target patterns (max 100, got {})",
-                self.targets.len()
-            );
+        if self.rules.len() > 100 {
+            anyhow::bail!("Too many rules (max 100, got {})", self.rules.len());
+        }
+        let mut names = std::collections::HashSet::new();
+        for rule in &self.rules {
+            if rule.name.trim().is_empty() || !names.insert(&rule.name) {
+                anyhow::bail!("Rule names must be nonempty and unique: {:?}", rule.name);
+            }
+            if rule.patterns.is_empty() || rule.evidence.is_empty() {
+                anyhow::bail!("Rule {:?} requires patterns and evidence", rule.name);
+            }
+            if rule.grace > 604_800 || rule.grace_cwd_deleted > 3600 {
+                anyhow::bail!(
+                    "Rule {:?}: grace must be 0..=604800s and grace_cwd_deleted 0..=3600s",
+                    rule.name
+                );
+            }
+        }
+
+        let target_patterns = self
+            .targets
+            .iter()
+            .chain(self.rules.iter().flat_map(|rule| &rule.patterns));
+        let target_count = target_patterns.clone().count();
+        if target_count > 100 {
+            anyhow::bail!("Too many target patterns (max 100, got {})", target_count);
         }
         if self.whitelist.len() > 100 {
             anyhow::bail!(
@@ -179,16 +261,13 @@ impl Config {
         }
 
         // Validate pattern lengths and compile regexes
-        for pattern in self.targets.iter().chain(self.whitelist.iter()) {
+        for pattern in target_patterns.clone().chain(&self.whitelist) {
             if pattern.len() > 1024 {
-                anyhow::bail!(
-                    "Pattern too long (max 1024 chars): {}...",
-                    &pattern[..50.min(pattern.len())]
-                );
+                anyhow::bail!("Pattern too long (max 1024 bytes, got {})", pattern.len());
             }
         }
 
-        for pattern in &self.targets {
+        for pattern in target_patterns {
             crate::scanner::compile_pattern(pattern)
                 .with_context(|| format!("Invalid target pattern: {pattern}"))?;
         }
@@ -895,7 +974,112 @@ pub fn validate_cmd() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scanner::OrphanEvidence::*;
     use serial_test::serial;
+
+    const RULE_EXAMPLE: &str = r#"
+        [[rules]]
+        name = "mcp"
+        patterns = ["mcp"]
+        grace = 60
+        evidence = ["dead_session", "live_session", "own_session"]
+        require_stdin_orphaned = true
+        kill_tree = true
+
+        [[rules]]
+        name = "dev"
+        patterns = ["vite"]
+        grace = 86400
+        evidence = ["dead_session", "live_session"]
+        kill_when_cwd_deleted = true
+        report_in_git_checkout = true
+    "#;
+
+    #[test]
+    fn test_rules_parse_full_example() {
+        let config: Config = toml::from_str(RULE_EXAMPLE).expect("parse rules");
+        assert_eq!(config.rules.len(), 2);
+        let mcp = &config.rules[0];
+        assert_eq!(mcp.name, "mcp");
+        assert_eq!(mcp.patterns, ["mcp"]);
+        assert_eq!(mcp.grace, 60);
+        assert_eq!(mcp.evidence, [DeadSession, LiveSession, OwnSession]);
+        assert!(mcp.require_stdin_orphaned && mcp.kill_tree);
+        let dev = &config.rules[1];
+        assert_eq!(dev.name, "dev");
+        assert_eq!(dev.grace, 86400);
+        assert_eq!(dev.evidence, [DeadSession, LiveSession]);
+        assert!(dev.kill_when_cwd_deleted && dev.report_in_git_checkout);
+        assert_eq!(dev.grace_cwd_deleted, 60);
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn test_effective_rules_legacy_only() {
+        let config: Config =
+            toml::from_str("targets = ['a']\ngrace_period = 30\nrequire_dead_session = true")
+                .expect("parse legacy config");
+        let rules: Vec<Rule> = config.effective_rules();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].name, "targets");
+        assert_eq!(rules[0].patterns, ["a"]);
+        assert_eq!(rules[0].grace, 30);
+        assert_eq!(rules[0].evidence, [DeadSession]);
+    }
+
+    #[test]
+    fn test_effective_rules_appends_targets_last() {
+        let config: Config = toml::from_str(&format!("targets = ['a']\n{RULE_EXAMPLE}"))
+            .expect("parse mixed config");
+        let rules = config.effective_rules();
+        let names: Vec<_> = rules.iter().map(|rule| rule.name.as_str()).collect();
+        assert_eq!(names, ["mcp", "dev", "targets"]);
+        assert_eq!(rules[2].evidence.len(), 5);
+    }
+
+    #[test]
+    fn test_validate_rule_limits() {
+        let mut config: Config = toml::from_str(RULE_EXAMPLE).expect("parse example");
+        config.rules[0].grace = 604_800;
+        assert!(config.validate().is_ok());
+        for (old, new) in [
+            ("grace = 60", "grace = 604801"),
+            ("grace = 60", "grace = 60\n        grace_cwd_deleted = 3601"),
+            (
+                "[\"dead_session\", \"live_session\", \"own_session\"]",
+                "[]",
+            ),
+            ("name = \"dev\"", "name = \"mcp\""),
+            ("patterns = [\"mcp\"]", "patterns = []"),
+            ("patterns = [\"mcp\"]", "patterns = ['[']"),
+        ] {
+            let invalid: Config = toml::from_str(&RULE_EXAMPLE.replace(old, new))
+                .expect("parse rule with invalid value");
+            assert!(invalid.validate().is_err(), "{new}");
+        }
+        config.targets = vec!["a".to_string(); 99];
+        assert!(config.validate().is_err());
+        config.targets.clear();
+        config.rules[0].patterns = vec!["a".repeat(1025)];
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn test_rule_unknown_field_rejected() {
+        let invalid = format!("{RULE_EXAMPLE}\naction = 'report'");
+        assert!(toml::from_str::<Config>(&invalid).is_err());
+    }
+
+    #[test]
+    fn test_without_grace() {
+        let mut config: Config = toml::from_str(RULE_EXAMPLE).expect("parse example");
+        config.without_grace();
+        assert_eq!(config.grace_period, 0);
+        assert!(config
+            .rules
+            .iter()
+            .all(|r| r.grace == 0 && r.grace_cwd_deleted == 0));
+    }
 
     #[test]
     fn test_default_config() {

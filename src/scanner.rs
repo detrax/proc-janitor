@@ -1,7 +1,7 @@
 use anyhow::Result;
 use nix::unistd::{getsid, Pid};
 use regex::Regex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 use sysinfo::System;
@@ -65,7 +65,7 @@ pub fn container_guard() -> Result<()> {
 /// session, 179 are their own session leader, and only 8 have a session leader
 /// that no longer exists — which is exactly the signature of "a terminal exited
 /// and left this process behind".
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OrphanEvidence {
     /// The session leader is gone: this process was started from a session (a
@@ -506,6 +506,7 @@ mod tests {
             grace_period: 30,
             sigterm_timeout: 5,
             targets: vec![],
+            rules: vec![],
             whitelist: vec![],
             require_dead_session: false,
             logging: crate::config::LoggingConfig {
@@ -525,6 +526,7 @@ mod tests {
             grace_period: 30,
             sigterm_timeout: 5,
             targets: vec!["[invalid".to_string()],
+            rules: vec![],
             whitelist: vec![],
             require_dead_session: false,
             logging: crate::config::LoggingConfig {
