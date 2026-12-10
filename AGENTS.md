@@ -36,9 +36,10 @@ Rust daemon + CLI that polls the process table to detect and kill orphaned proce
 - Read `CLAUDE.md` first for build commands and architecture overview
 - `cargo build` must succeed before `cargo test` (integration tests invoke the binary)
 - All fs2 calls use fully qualified syntax (`fs2::FileExt::lock_exclusive(...)`)
-- Never introduce `unsafe` code or new `unwrap()` calls. The `unsafe` half is pinned by
-  `test_src_contains_no_unsafe_code`; if a change genuinely needs it, update the rule and that test
-  together with the justification rather than adding it quietly
+- Never introduce new `unsafe` code or `unwrap()` calls. The one exception is
+  the documented macOS `proc_pidinfo` call in `procinfo::cwd_state`, needed
+  to read the kernel's working-directory inode and detect a replacement at
+  the same path. `test_src_limits_unsafe_to_macos_cwd_probe` pins that exception
 
 ### Testing Requirements
 ```bash

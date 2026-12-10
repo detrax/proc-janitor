@@ -1015,19 +1015,13 @@ fn test_session_clean_fallback_spares_unmatched_processes() {
     );
 }
 
-/// `AGENTS.md` states: "Never introduce `unsafe` code or new `unwrap()` calls".
-///
-/// That rule was broken silently once — two `unsafe` blocks reached a release
-/// before anyone noticed — so it is pinned here rather than left to review. A
-/// stated invariant that nothing checks is a preference, not a rule.
-///
-/// If a future change genuinely needs `unsafe`, the honest move is to update
-/// `AGENTS.md` and this test together, with the justification, instead of
-/// quietly adding it.
+/// Pin the one documented FFI exception in AGENTS.md. Every other unsafe
+/// token in production source is still rejected.
 #[test]
-fn test_src_contains_no_unsafe_code() {
+fn test_src_limits_unsafe_to_macos_cwd_probe() {
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut offenders = Vec::new();
+    let mut cwd_ffi_calls = 0;
 
     for entry in std::fs::read_dir(&src).expect("failed to read src/") {
         let path = entry.expect("bad dir entry").path();
@@ -1046,7 +1040,16 @@ fn test_src_contains_no_unsafe_code() {
             let is_keyword = code
                 .split(|c: char| !c.is_alphanumeric() && c != '_')
                 .any(|token| token == "unsafe");
-            if is_keyword {
+            if is_keyword
+                && path.file_name().is_some_and(|name| name == "procinfo.rs")
+                && code == "let info = unsafe {"
+                && text
+                    .lines()
+                    .nth(i + 1)
+                    .is_some_and(|next| next.trim_start() == "let written = libc::proc_pidinfo(")
+            {
+                cwd_ffi_calls += 1;
+            } else if is_keyword {
                 offenders.push(format!(
                     "{}:{}: {}",
                     path.file_name().unwrap().to_string_lossy(),
@@ -1057,9 +1060,10 @@ fn test_src_contains_no_unsafe_code() {
         }
     }
 
+    assert_eq!(cwd_ffi_calls, 1, "expected exactly one macOS cwd FFI block");
     assert!(
         offenders.is_empty(),
-        "src/ must contain no `unsafe` code (AGENTS.md), found:\n  {}",
+        "src/ must contain no other `unsafe` code (AGENTS.md), found:\n  {}",
         offenders.join("\n  ")
     );
 }

@@ -8,6 +8,8 @@ mod kill;
 mod logger;
 #[allow(dead_code)] // Used by the rule-aware scanner.
 mod policy;
+#[allow(dead_code)] // Used by the rule-aware scanner.
+mod procinfo;
 mod scanner;
 mod session;
 mod util;
