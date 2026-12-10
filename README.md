@@ -174,8 +174,9 @@ can exit on its own, and logs every kill.
 
 Use `[[rules]]` in the TOML config to give different orphan targets their own
 grace periods and accepted session evidence. Explicit rules are tried in file
-order. Existing `targets`, if configured, are a final fallback with the
-existing `grace_period` and `require_dead_session` settings.
+order. The first matching pattern selects the rule even if its evidence
+rejects the process. Existing `targets` are a final fallback for command lines
+that match no explicit rule, using `grace_period` and `require_dead_session`.
 
 ```toml
 [[rules]]

@@ -166,7 +166,6 @@ impl Config {
     }
 
     /// Explicit rules in file order, then legacy targets as one fallback rule.
-    #[allow(dead_code)] // Used by the rule-aware scanner.
     pub fn effective_rules(&self) -> Vec<Rule> {
         let mut rules = self.rules.clone();
         if !self.targets.is_empty() {
@@ -191,7 +190,6 @@ impl Config {
     }
 
     /// One-shot CLI commands evaluate without waiting.
-    #[allow(dead_code)] // Used by the rule-aware CLI.
     pub fn without_grace(&mut self) {
         self.grace_period = 0;
         for rule in &mut self.rules {

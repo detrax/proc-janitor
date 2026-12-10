@@ -631,7 +631,7 @@ pub fn start(foreground: bool, dry_run: bool) -> Result<()> {
     // Refuse to start a daemon that has no targets — it would silently do
     // nothing. A fresh install with no config file yields empty targets (see
     // config::load), so this guides the user to set up before starting.
-    if config.targets.is_empty() {
+    if config.targets.is_empty() && config.rules.is_empty() {
         let _ = fs2::FileExt::unlock(&lock_file);
         bail!(
             "No target patterns configured — the daemon would do nothing. \

@@ -44,6 +44,7 @@ pub fn build_process_tree(config: &Config) -> Result<HashMap<u32, ProcessNode>> 
     let target_patterns: Vec<Regex> = config
         .targets
         .iter()
+        .chain(config.rules.iter().flat_map(|rule| &rule.patterns))
         .filter_map(|p| match crate::scanner::compile_pattern(p) {
             Ok(re) => Some(re),
             Err(e) => {
@@ -77,8 +78,8 @@ pub fn build_process_tree(config: &Config) -> Result<HashMap<u32, ProcessNode>> 
             .collect::<Vec<_>>()
             .join(" ");
 
-        // The same matcher the scanner uses, so the tree highlights exactly what
-        // a scan would select.
+        // Use the scanner's matcher for the pattern highlight. The cleanable
+        // summary below also consults the scanner for the actual verdict.
         let is_target = crate::scanner::matches_any(&target_patterns, &cmdline);
         let is_whitelisted = crate::scanner::matches_any(&whitelist_patterns, &cmdline);
         let is_orphan = ppid == 1;
@@ -117,8 +118,8 @@ pub fn build_process_tree(config: &Config) -> Result<HashMap<u32, ProcessNode>> 
 
 /// Print ASCII process tree
 pub fn print_tree(filter_targets: bool, pattern: Option<&str>) -> Result<()> {
-    let config = Config::load()?;
-    let nodes = build_process_tree(&config)?;
+    let mut config = Config::load()?;
+    let mut nodes = build_process_tree(&config)?;
     let color = use_color();
 
     // Optional pattern filter
@@ -138,6 +139,18 @@ pub fn print_tree(filter_targets: bool, pattern: Option<&str>) -> Result<()> {
         pids.sort();
     }
 
+    // Whitelist protection extends through descendants, as in the scanner.
+    let mut protected = HashSet::new();
+    for node in nodes.values().filter(|n| n.is_whitelisted) {
+        protected.insert(node.pid);
+        crate::util::collect_descendants(node.pid, &children, &mut protected);
+    }
+    for pid in protected {
+        if let Some(node) = nodes.get_mut(&pid) {
+            node.is_whitelisted = true;
+        }
+    }
+
     // Statistics
     let total = nodes.len();
     let targets: Vec<_> = nodes
@@ -145,17 +158,12 @@ pub fn print_tree(filter_targets: bool, pattern: Option<&str>) -> Result<()> {
         .filter(|n| n.is_target && !n.is_whitelisted)
         .collect();
 
-    // Expand orphan roots to include all their descendant targets (cleanable)
-    let mut orphan_tree_pids = HashSet::new();
-    for node in targets.iter() {
-        if node.is_orphan {
-            orphan_tree_pids.insert(node.pid);
-            crate::util::collect_descendants(node.pid, &children, &mut orphan_tree_pids);
-        }
-    }
-    let orphan_targets: Vec<_> = targets
-        .iter()
-        .filter(|n| orphan_tree_pids.contains(&n.pid))
+    config.without_grace();
+    let orphan_targets: Vec<_> = crate::scanner::Scanner::new(config)?
+        .scan()?
+        .into_iter()
+        .filter(|o| o.verdict == crate::policy::Verdict::Kill)
+        .filter_map(|o| nodes.get(&o.pid))
         .collect();
     let total_reclaimable: f64 = orphan_targets.iter().map(|n| n.memory_mb).sum();
 
