@@ -113,7 +113,8 @@ fn parse_lsof_stdin(out: &str) -> Stdin {
         Some(kind @ ("PIPE" | "unix")) => {
             let name = fields.find_map(|line| line.strip_prefix('n'));
             match (kind, name) {
-                ("PIPE", Some("")) => Stdin::Orphaned,
+                // What lsof prints once the other end is closed.
+                ("PIPE", Some("")) | ("unix", Some("->(none)")) => Stdin::Orphaned,
                 (_, Some(name))
                     if name.strip_prefix("->0x").is_some_and(|peer| {
                         !peer.is_empty() && peer.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -121,8 +122,7 @@ fn parse_lsof_stdin(out: &str) -> Stdin {
                 {
                     Stdin::Connected
                 }
-                // A Unix socket path says nothing about its peer, and
-                // lsof prints "->(none)" for both fresh and disconnected sockets.
+                // A Unix socket path says nothing about its peer.
                 _ => Stdin::Unknown,
             }
         }
@@ -141,7 +141,7 @@ mod tests {
             ("p1\nf0\ntPIPE\nn\n", Stdin::Orphaned),
             ("p1\nf0\ntunix\nn->0x5faf\n", Stdin::Connected),
             ("p1\nf0\ntunix\nn/tmp/probe.sock\n", Stdin::Unknown),
-            ("p1\nf0\ntunix\nn->(none)\n", Stdin::Unknown),
+            ("p1\nf0\ntunix\nn->(none)\n", Stdin::Orphaned),
             ("p1\nf0\ntunix\nn\n", Stdin::Unknown),
             ("p1\nf0\ntunix\nn/tmp/probe->0x5faf\n", Stdin::Unknown),
             ("p1\nf0\ntPIPE\nn->0xb380\n", Stdin::Connected),
