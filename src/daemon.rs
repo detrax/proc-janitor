@@ -968,7 +968,8 @@ pub fn status(json: bool) -> Result<()> {
             // Show config summary
             if let Some(ref config) = config_info {
                 println!(
-                    "  Patterns: {} target(s), {} whitelisted",
+                    "  Patterns: {} rule(s), {} target(s), {} whitelisted",
+                    config.rules.len(),
                     config.targets.len(),
                     config.whitelist.len()
                 );

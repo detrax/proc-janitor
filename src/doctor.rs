@@ -94,7 +94,13 @@ fn check_config_validation() -> bool {
 fn check_targets_configured() -> bool {
     match config::Config::load() {
         Ok(config) => {
-            if config.targets.is_empty() {
+            if config.targets.is_empty() && !config.rules.is_empty() {
+                pass(
+                    "Target patterns",
+                    &format!("{} rule(s) configured", config.rules.len()),
+                );
+                true
+            } else if config.targets.is_empty() {
                 fail(
                     "Target patterns",
                     "No target patterns configured",
