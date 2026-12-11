@@ -110,6 +110,10 @@ pub fn kill_process_with_sys(
     };
 
     if still_alive {
+        // The PID may have been reused while we waited.
+        if start_time.is_some_and(|st| !verify_process_identity_with_sys(sys, pid, st)) {
+            return Ok(Signal::SIGTERM);
+        }
         match kill(nix_pid, Signal::SIGKILL) {
             Ok(()) => Ok(Signal::SIGKILL),
             Err(Errno::ESRCH) => Ok(Signal::SIGTERM),
