@@ -443,7 +443,22 @@ impl Scanner {
                     tracked.last_seen = now;
                     let (cwd, stdin, verdict) = if inherited.is_some() {
                         tracked.deleted = None;
-                        (Cwd::NotChecked, Stdin::NotChecked, Verdict::Kill)
+                        // A rule that spares Git checkouts spares a descendant
+                        // working in one too, and its own subtree with it.
+                        let in_git = rule.report_in_git_checkout
+                            && matches!(procinfo::cwd_state(pid), CwdState::Present(path) if procinfo::in_git_checkout(&path));
+                        if in_git {
+                            forced_rule = None;
+                            (
+                                Cwd::Present { in_git: true },
+                                Stdin::NotChecked,
+                                Verdict::Announce {
+                                    kill_after_secs: None,
+                                },
+                            )
+                        } else {
+                            (Cwd::NotChecked, Stdin::NotChecked, Verdict::Kill)
+                        }
                     } else {
                         let cwd = tracked.observe_cwd(pid, rule, now);
                         let stdin = if rule.require_stdin_orphaned {

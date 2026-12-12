@@ -103,18 +103,31 @@ pub fn stdin_state(_pid: u32) -> Stdin {
 
 #[cfg(any(target_os = "macos", test))]
 fn parse_lsof_stdin(out: &str) -> Stdin {
-    let fields = out
+    let mut fields = out
         .lines()
         .skip_while(|line| *line != "f0")
         .skip(1)
         .take_while(|line| !line.starts_with(['f', 'p']));
     let kind = fields.clone().find_map(|line| line.strip_prefix('t'));
     match kind {
-        Some("PIPE" | "unix") => match fields.filter_map(|line| line.strip_prefix('n')).next() {
-            Some(name) if name.contains("->") => Stdin::Connected,
-            Some(_) => Stdin::Orphaned,
-            None => Stdin::Unknown,
-        },
+        Some(kind @ ("PIPE" | "unix")) => {
+            let name = fields.find_map(|line| line.strip_prefix('n'));
+            match (kind, name) {
+                // lsof prints "->(none)" for a closed peer. A never-connected
+                // socket looks the same, but nothing hands one to a child as
+                // stdin: all 73 live MCP sockets here show "->0x…".
+                ("PIPE", Some("")) | ("unix", Some("->(none)")) => Stdin::Orphaned,
+                (_, Some(name))
+                    if name.strip_prefix("->0x").is_some_and(|peer| {
+                        !peer.is_empty() && peer.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    }) =>
+                {
+                    Stdin::Connected
+                }
+                // A Unix socket path says nothing about its peer.
+                _ => Stdin::Unknown,
+            }
+        }
         Some(_) => Stdin::Other,
         None => Stdin::Unknown,
     }
@@ -129,7 +142,12 @@ mod tests {
         for (out, expected) in [
             ("p1\nf0\ntPIPE\nn\n", Stdin::Orphaned),
             ("p1\nf0\ntunix\nn->0x5faf\n", Stdin::Connected),
+            ("p1\nf0\ntunix\nn/tmp/probe.sock\n", Stdin::Unknown),
+            ("p1\nf0\ntunix\nn->(none)\n", Stdin::Orphaned),
+            ("p1\nf0\ntunix\nn\n", Stdin::Unknown),
+            ("p1\nf0\ntunix\nn/tmp/probe->0x5faf\n", Stdin::Unknown),
             ("p1\nf0\ntPIPE\nn->0xb380\n", Stdin::Connected),
+            ("p1\nf0\ntPIPE\nnunexpected\n", Stdin::Unknown),
             ("p1\nf0\ntCHR\nn/dev/null\n", Stdin::Other),
             ("p1\nf0\ntPIPE\n", Stdin::Unknown),
             ("", Stdin::Unknown),
