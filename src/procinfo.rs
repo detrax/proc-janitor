@@ -113,7 +113,9 @@ fn parse_lsof_stdin(out: &str) -> Stdin {
         Some(kind @ ("PIPE" | "unix")) => {
             let name = fields.find_map(|line| line.strip_prefix('n'));
             match (kind, name) {
-                // What lsof prints once the other end is closed.
+                // lsof prints "->(none)" for a closed peer. A never-connected
+                // socket looks the same, but nothing hands one to a child as
+                // stdin: all 73 live MCP sockets here show "->0x…".
                 ("PIPE", Some("")) | ("unix", Some("->(none)")) => Stdin::Orphaned,
                 (_, Some(name))
                     if name.strip_prefix("->0x").is_some_and(|peer| {

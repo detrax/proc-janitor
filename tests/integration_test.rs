@@ -1325,6 +1325,41 @@ mod orphan_rules {
     }
 
     #[cfg(target_os = "macos")]
+    #[test]
+    fn test_kill_tree_spares_child_in_git_checkout() {
+        let home = sandbox();
+        let root = Probe::new("tree_git_root");
+        let leaf = Probe::new("tree_git_leaf");
+        let leaf_executable = leaf.sleep_link(&home);
+        // The sandbox lives below a .git marker, the root's cwd (/tmp) does not.
+        let script = home.path().join(&root.marker);
+        fs::write(
+            &script,
+            format!(
+                "(cd \"{}\" && exec \"{}\" 31) & wait\n",
+                home.path().display(),
+                leaf_executable.display()
+            ),
+        )
+        .expect("write root script");
+        write_config(
+            &home,
+            "",
+            &[&root.marker],
+            "grace = 0\nreport_in_git_checkout = true\nkill_tree = true",
+        );
+        spawn(Path::new("/tmp"), false, Path::new("/bin/sh"), &script);
+        assert!(wait_for(|| leaf.alive()));
+        let out = clean(&home);
+        let leaf_survived = leaf.alive();
+        let root_gone = !root.alive();
+        drop((root, leaf));
+        assert_ok(&out);
+        assert!(root_gone, "root outside Git should be terminated");
+        assert!(leaf_survived, "child in a Git checkout should survive");
+    }
+
+    #[cfg(target_os = "macos")]
     const DEV: &str = "grace = 86400\nkill_when_cwd_deleted = true\nreport_in_git_checkout = true";
 
     #[cfg(target_os = "macos")]
